@@ -1,6 +1,9 @@
 const SLUG_LENGTH = 7;
 const SLUG_CHARS = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
 const SLUG_REGEX = /^[A-Za-z0-9_-]{3,32}$/;
+const SHARE_DATA_PATH = '/share/data/';
+const CANONICAL_SHARE_HOST = 'share.himais0giiiin.com';
+const CANONICAL_EDITOR_ORIGIN = 'https://himais0giiiin.com';
 
 // 共有データ (圧縮済み文字列) の最大長。これを超える保存要求は 413 で拒否する。
 const MAX_SHARE_LENGTH = 256 * 1024;
@@ -73,7 +76,7 @@ const allowedOrigins: RegExp[] = [
   /^https?:\/\/([a-zA-Z0-9-]+\.)?himais0giiiin\.com$/,
   /^https?:\/\/beta\.himais0giiiin\.com$/,
   /^https?:\/\/([a-zA-Z0-9-]+\.)?edbb\.himaiso\.workers\.dev$/,
-  /^https?:\/\/edbplugin\.github\.io$/,
+  /^https?:\/\/(edbplugin|himais0giiiin)\.github\.io$/i,
 ];
 
 // ========= CORS ヘッダ生成 =========
@@ -205,12 +208,13 @@ export default {
       }
 
       const shortUrl = `${url.origin}/${slug}`;
-      return respondJson(200, { url: shortUrl }, cors);
+      return respondJson(200, { url: shortUrl, shareId: slug }, cors);
     }
 
-    // ===== 2. リダイレクト =====
+    // ===== 2. 共有データの取得と短縮リンクの解決 =====
     if (request.method === 'GET') {
-      const path = url.pathname.replace(/^\/+/, '');
+      const wantsData = url.pathname.startsWith(SHARE_DATA_PATH);
+      const path = wantsData ? url.pathname.slice(SHARE_DATA_PATH.length) : url.pathname.replace(/^\/+/, '');
       const isSlugCandidate = SLUG_REGEX.test(path);
 
       if (isSlugCandidate) {
@@ -220,11 +224,14 @@ export default {
         try {
           const share = await env.SHORT_KV.get(`share:${path}`);
           if (share) {
-            const redirectUrl = `https://himais0giiiin.com/editor/?share=${encodeURIComponent(share)}`;
+            if (wantsData) return respondJson(200, { share }, { ...cors, 'Cache-Control': 'no-store' });
+            const editorOrigin = url.hostname === CANONICAL_SHARE_HOST ? CANONICAL_EDITOR_ORIGIN : url.origin;
+            const redirectUrl = new URL('/editor/', editorOrigin);
+            redirectUrl.searchParams.set('shareId', path);
             return new Response(null, {
               status: 302,
               headers: {
-                Location: redirectUrl,
+                Location: redirectUrl.href,
                 ...cors,
               },
             });
@@ -234,6 +241,8 @@ export default {
           return respondText(500, 'Internal Error', cors);
         }
       }
+
+      if (wantsData) return respondJson(404, { error: '共有データが見つかりません' }, cors);
 
       // 静的アセットへフォールバック
       return proxyAssets(request, env, cors);

@@ -78,3 +78,27 @@ test('failed guest joins and restoring the pre-room backup return to local savin
   assert.equal(f.library.list().length, 1);
   assert.equal(f.library.active.state, original.state);
 });
+
+test('editing a share creates a separate project and preserves the personal project and history', () => {
+  const f = fixture();
+  const original = f.library.active;
+  f.share(true);
+  const state = '{"shared":true}';
+  f.createFromShare(state);
+  assert.equal(f.library.list().length, 2);
+  assert.notEqual(f.library.active.id, original.id);
+  assert.equal(f.library.active.state, state);
+  assert.equal(f.library.active.history[0].state, state);
+  assert.deepEqual(f.library.get(original.id), original);
+  assert.equal(f.nodes.get('projectTitleInput').value, '共有プロジェクト');
+});
+
+test('a failed share copy preserves the personal project as active', () => {
+  const f = fixture();
+  const original = f.library.active;
+  f.share(true);
+  globalThis.localStorage.setItem = () => { throw new Error('quota'); };
+  assert.throws(() => f.createFromShare('{"shared":true}'), /quota/);
+  assert.deepEqual(f.library.active, original);
+  assert.equal(f.library.list().length, 1);
+});

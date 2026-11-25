@@ -12,7 +12,7 @@ export function initEvents() {
     };
     Blockly.Python.forBlock['on_ready'] = function (block) {
         const branch = getBranchCode(block, 'DO');
-        return `\n@bot.event\nasync def on_ready():\n    print(f'Logged in as {bot.user}')\n    try:\n        synced = await bot.tree.sync()\n        print(f"Synced {len(synced)} command(s)")\n    except Exception as e:\n        print(e)\n${branch.trimEnd()}\n`;
+        return `\n@bot.event\nasync def on_ready():\n    print(f'Logged in as {bot.user}')\n${branch.trimEnd()}\n`;
     };
 
     Blockly.Blocks['on_message_create'] = {

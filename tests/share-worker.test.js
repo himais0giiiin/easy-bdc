@@ -18,25 +18,50 @@ function createEnv(extra = {}) {
   };
 }
 
+const shareOrigin = 'https://share.himais0giiiin.com';
+
 function createRequest(share, headers = {}) {
-  return new Request('https://share.example/share/create', {
+  return new Request(shareOrigin + '/share/create', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify({ share }),
   });
 }
 
-test('short share links redirect to the editor with the stored payload', async () => {
+test('a large share redirects by ID and retrieves the original payload', async () => {
   const { env } = createEnv();
-
-  const created = await worker.fetch(createRequest('abc123'), env);
+  const share = 'A+-$'.repeat(64 * 1024);
+  const created = await worker.fetch(createRequest(share), env);
   assert.equal(created.status, 200);
-  const slug = new URL((await created.json()).url).pathname.slice(1);
+  const { url, shareId } = await created.json();
+  const slug = new URL(url).pathname.slice(1);
   assert.match(slug, /^[A-Za-z0-9]{7}$/);
+  assert.equal(shareId, slug);
 
-  const redirect = await worker.fetch(new Request(`https://share.example/${slug}`), env);
+  const redirect = await worker.fetch(new Request(url), env);
   assert.equal(redirect.status, 302);
-  assert.equal(redirect.headers.get('Location'), 'https://himais0giiiin.com/editor/?share=abc123');
+  assert.equal(redirect.headers.get('Location'), 'https://himais0giiiin.com/editor/?shareId=' + slug);
+
+  const origin = 'https://himais0giiiin.github.io';
+  const response = await worker.fetch(new Request(shareOrigin + '/share/data/' + slug, {
+    headers: { Origin: origin },
+  }), env);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('Access-Control-Allow-Origin'), origin);
+  assert.deepEqual(await response.json(), { share });
+});
+
+test('existing short IDs keep working and missing shares return 404', async () => {
+  const { store, env } = createEnv();
+  store.set('share:legacy1', 'existing-data');
+  const preview = 'https://beta-edbb.himaiso.workers.dev';
+  const redirect = await worker.fetch(new Request(preview + '/legacy1'), env);
+  assert.equal(redirect.headers.get('Location'), preview + '/editor/?shareId=legacy1');
+
+  const response = await worker.fetch(new Request(preview + '/share/data/legacy1'), env);
+  assert.deepEqual(await response.json(), { share: 'existing-data' });
+  const missing = await worker.fetch(new Request(preview + '/share/data/missing'), env);
+  assert.equal(missing.status, 404);
 });
 
 test('share creation rejects oversized payloads without writing to KV', async () => {

@@ -1458,9 +1458,11 @@ const initializeApp = async () => {
   }
 
   // --- Blocklyのブロック定義 ---
+  let projects;
   const shareFeature = initShareFeature({
     workspace,
     storage,
+    createProjectFromShare: state => projects.createFromShare(state),
   });
 
   // --- リアルタイム共同編集機能の初期化 ---
@@ -1929,7 +1931,7 @@ const initializeApp = async () => {
 
 
   // --- Load Saved Data ---
-  const projects = setupProjectUI({ workspace, storage, shareFeature, collabManager,
+  projects = setupProjectUI({ workspace, storage, shareFeature, collabManager,
     onLoad: () => { scheduleLiveCodeRefresh(); resizeWorkspace(); window.dispatchEvent(new Event('edbb-workspace-loaded')); } });
   window.__edbb_projects = projects;
   const sharedApplied = await shareFeature.applySharedLayoutFromQuery();

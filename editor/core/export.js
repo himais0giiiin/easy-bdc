@@ -491,6 +491,13 @@ const buildInlineRuntimeHelpers = ({ usesJson, usesModal, usesLogging }) => {
   return helpers.trim();
 };
 
+const syncApplicationCommands = `        if self.tree.get_commands():
+            try:
+                synced = await self.tree.sync()
+                print(f"Synced {len(synced)} command(s)")
+            except Exception as error:
+                print(f"Application command sync failed: {error}")`;
+
 export const generatePythonCode = (workspace) => {
   if (!workspace) return '';
   const botSettings = getWorkspaceBotSettings(workspace);
@@ -586,7 +593,11 @@ ${header}
 # 使用しているブロックに必要な intent のみ有効化しています
 ${buildIntentsSection(bodyCode, botSettings)}
 
-bot = commands.Bot(command_prefix=${JSON.stringify(commandPrefix)}, intents=intents)
+class EasyBot(commands.Bot):
+    async def setup_hook(self):
+${syncApplicationCommands}
+
+bot = EasyBot(command_prefix=${JSON.stringify(commandPrefix)}, intents=intents)
 ${helperSection}
 ${bodyCode}
 
@@ -861,6 +872,7 @@ class EasyBot(commands.Bot):
     async def setup_hook(self):
         for ext in ${JSON.stringify(cogsToLoad)}:
             await self.load_extension(ext)
+${syncApplicationCommands}
 
 bot = EasyBot(command_prefix=${JSON.stringify(commandPrefix)}, intents=intents)
 

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generatePythonCode, generateSplitPythonFiles } from '../editor/core/export.js';
+import { templateState } from '../editor/templates.js';
 
 const makeBlock = (type, code) => ({
   type, code, isShadow: () => false, isEnabled: () => true,
@@ -65,4 +66,34 @@ test('custom block initialization preserves Blockly rounding operations', async 
   const { initMisc } = await import('../editor/blocks/misc.js');
   initMisc();
   assert.equal(Blockly.Python.forBlock.math_round, standardRoundingGenerator);
+});
+
+test('slash templates sync once at startup in both export modes', async () => {
+  const workspace = workspaceWith([]);
+  Blockly.Blocks = {};
+  Blockly.FieldDropdown = class {};
+  Blockly.Python.forBlock = {};
+  Blockly.Python.statementToCode = () => '    pass\n';
+  const { initCommands } = await import('../editor/blocks/commands.js');
+  const { initEvents } = await import('../editor/blocks/events.js');
+  initCommands();
+  initEvents();
+
+  for (const template of ['hello', 'ticket', 'embed']) {
+    const { type, fields } = JSON.parse(templateState(template)).blocks.blocks[0];
+    const command = makeBlock(type, '');
+    command.getFieldValue = name => fields[name];
+    command.code = Blockly.Python.forBlock[type](command);
+    const ready = makeBlock('on_ready', Blockly.Python.forBlock.on_ready({}));
+    for (const blocks of [[command], [command, ready]]) {
+      workspace.getTopBlocks = () => blocks;
+      const single = generatePythonCode(workspace);
+      const split = generateSplitPythonFiles(workspace);
+      assert.match(single, /@bot\.tree\.command/);
+      assert.match(single, /async def setup_hook\(self\):[\s\S]*await self\.tree\.sync\(\)/);
+      assert.match(split['bot.py'], /await self\.load_extension\(ext\)[\s\S]*await self\.tree\.sync\(\)/);
+      assert.equal((single.match(/\.tree\.sync\(/g) || []).length, 1);
+      assert.equal((Object.values(split).join('\n').match(/\.tree\.sync\(/g) || []).length, 1);
+    }
+  }
 });

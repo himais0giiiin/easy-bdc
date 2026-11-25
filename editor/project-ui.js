@@ -223,5 +223,14 @@ export function setupProjectUI({ workspace, storage, shareFeature, collabManager
   });
   document.getElementById('newProjectBtn').disabled = blocked();
   document.getElementById('importBtn').disabled = blocked();
-  return { library, render, checkpoint: save };
+  const createFromShare = state => {
+    if (!library || !shareFeature.isShareViewMode() || collabManager.status !== 'disconnected' || guestSession) {
+      throw new Error('共有作品を保存できません。プロジェクトの保存状態を確認してください。');
+    }
+    const sharedTitle = '共有プロジェクト';
+    library.create(sharedTitle, state);
+    setTitle(sharedTitle);
+    workspace.clearUndo();
+  };
+  return { library, render, checkpoint: save, createFromShare };
 }

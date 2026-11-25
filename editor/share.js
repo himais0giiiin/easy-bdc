@@ -1,5 +1,8 @@
 // 共有機能全体で使う定数を定義
 const SHARE_QUERY_KEY = 'share';
+const SHARE_ID_QUERY_KEY = 'shareId';
+const SHARE_ID_PATTERN = /^[A-Za-z0-9_-]{3,32}$/;
+const MAX_INLINE_URL_LENGTH = 16000;
 const SHARE_STATUS_SHOW_MS = 2500;
 const SHARE_SHORTENER_ENDPOINT = '/share/create';
 const SHARE_IMPORT_SKIP_KEY = 'share_import_dialog_skip';
@@ -354,221 +357,6 @@ ${xml}
   }
 }
 
-// 閲覧ビューと編集ビュー間の履歴管理を担当するクラス
-class ShareHistoryManager {
-  // 依存（storage / viewState / notifier / URL生成関数）をまとめて受け取る
-  constructor({ storage, statusNotifier, viewStateController, buildShareUrl }) {
-    this.storage = storage;
-    this.statusNotifier = statusNotifier;
-    this.viewStateController = viewStateController;
-    this.buildShareUrl = typeof buildShareUrl === 'function' ? buildShareUrl : null;
-    this.initialShareEncoded = '';
-    this.historyEditSnapshot = '';
-    this.historyTrackingActive = false;
-    this.historyEditEntryCreated = false;
-    this.boundPopstateHandler = null;
-    this.boundPageShowHandler = null;
-    this.skipShareViewOnBack = false;
-    this.ensurePageShowListener();
-  }
-
-  // 閲覧ビュー用の履歴エントリを現在ページへマージ
-  registerShareView(encoded) {
-    if (!encoded || typeof window === 'undefined' || !window.history?.replaceState) {
-      return false;
-    }
-    try {
-      const shareUrl = this.resolveShareViewUrl(encoded);
-      window.history.replaceState({ shareHistoryMode: 'share-view' }, '', shareUrl);
-      this.initialShareEncoded = encoded;
-      this.historyTrackingActive = true;
-      this.skipShareViewOnBack = false;
-      this.ensureHistoryListener();
-      return true;
-    } catch (error) {
-      console.warn('Failed to register share view history entry', error);
-      this.reset();
-      return false;
-    }
-  }
-
-  // 編集開始時に pushState で差分エントリを積む
-  beginEditingTransition() {
-    if (
-      !this.historyTrackingActive ||
-      this.historyEditEntryCreated ||
-      typeof window === 'undefined' ||
-      !window.history?.pushState
-    ) {
-      return false;
-    }
-    try {
-      const editUrl = this.buildEditingHistoryUrl();
-      window.history.pushState({ shareHistoryMode: 'edit-view' }, '', editUrl);
-      this.historyEditEntryCreated = true;
-      this.skipShareViewOnBack = true;
-      this.ensureHistoryListener();
-      return true;
-    } catch (error) {
-      console.warn('Failed to register editing history entry', error);
-      return false;
-    }
-  }
-
-  // popstate リスナーを重複なく登録
-  ensureHistoryListener() {
-    if (this.boundPopstateHandler || typeof window === 'undefined') return;
-    this.boundPopstateHandler = (event) => this.handleHistoryNavigation(event);
-    window.addEventListener('popstate', this.boundPopstateHandler);
-  }
-
-  // BFCache 復帰などの pageshow を監視して閲覧ビューへ戻す
-  ensurePageShowListener() {
-    if (this.boundPageShowHandler || typeof window === 'undefined') return;
-    this.boundPageShowHandler = (event) => this.handlePageShow(event);
-    window.addEventListener('pageshow', this.boundPageShowHandler);
-  }
-
-  // popstate発火でモードごとの復元処理を振り分け
-  handleHistoryNavigation(event) {
-    if (!this.historyTrackingActive) return;
-    const mode = event.state?.shareHistoryMode;
-    if (mode === 'share-view') {
-      if (this.skipShareViewOnBack) {
-        this.skipShareViewOnBack = false;
-        window.history.back();
-        return;
-      }
-      void this.restoreShareHistoryView();
-    } else if (mode === 'edit-view') {
-      void this.restoreEditingHistoryView();
-    }
-  }
-
-  handlePageShow(event) {
-    if (!this.initialShareEncoded) return;
-    if (!this.wasHistoryNavigation(event)) return;
-    // 履歴経由で戻った場合は常に閲覧ビューとして再読込（自動保存を防ぐ）
-    this.historyEditEntryCreated = false;
-    this.historyEditSnapshot = '';
-    void this.restoreShareHistoryView({ silent: true, skipSnapshot: true });
-  }
-
-  wasHistoryNavigation(event) {
-    if (event?.persisted) return true;
-    const perf = typeof performance !== 'undefined' ? performance : null;
-    const navEntries = perf?.getEntriesByType?.('navigation');
-    const latestNav = Array.isArray(navEntries) ? navEntries[0] : null;
-    if (latestNav?.type === 'back_forward') return true;
-    const legacyNav = perf?.navigation;
-    return !!legacyNav && legacyNav.type === legacyNav.TYPE_BACK_FORWARD;
-  }
-
-  // 編集ビューの現在状態を文字列でスナップショット化
-  captureEditingSnapshot() {
-    if (!this.storage || typeof this.storage.exportMinified !== 'function') {
-      return '';
-    }
-    try {
-      return this.storage.exportMinified() || '';
-    } catch (error) {
-      console.warn('Failed to export editing snapshot', error);
-      return '';
-    }
-  }
-
-  // 閲覧ビューへ戻る際に共有データを読み込み直す
-  async restoreShareHistoryView({ silent = false, skipSnapshot = false } = {}) {
-    if (!this.initialShareEncoded) return;
-    if (!skipSnapshot) {
-      const snapshot = this.captureEditingSnapshot();
-      if (snapshot) {
-        this.historyEditSnapshot = snapshot;
-      }
-    }
-    try {
-      await this.importEncodedPayload(this.initialShareEncoded);
-      this.viewStateController?.setMode(true);
-      if (!silent) {
-        this.statusNotifier?.show('共有ビューを再読込しました', 'info');
-      }
-    } catch (error) {
-      console.warn('Failed to restore share view state from history', error);
-      if (!silent) {
-        this.statusNotifier?.show('共有ビューへの復元に失敗しました', 'error');
-      }
-    }
-  }
-
-  // 編集ビューへ進む際に保存済みスナップショットを復元
-  async restoreEditingHistoryView() {
-    if (this.historyEditSnapshot) {
-      try {
-        await this.importEncodedPayload(this.historyEditSnapshot);
-      } catch (error) {
-        console.error('Failed to restore editing workspace from snapshot', error);
-        this.statusNotifier?.show('編集内容の復元に失敗しました', 'error');
-        return false;
-      }
-    }
-    this.viewStateController?.setMode(false);
-    // 復元した編集内容をローカル保存へ反映する
-    this.storage?.save?.();
-    this.statusNotifier?.show('編集ビューへ戻りました', 'info');
-    this.skipShareViewOnBack = true;
-    return true;
-  }
-
-  // storage へ Minified データを流し込む共通処理
-  async importEncodedPayload(encoded) {
-    if (!encoded) {
-      throw new Error('ENCODE_MISSING');
-    }
-    if (!this.storage || typeof this.storage.importMinified !== 'function') {
-      throw new Error('STORAGE_NOT_READY');
-    }
-    if (!await this.storage.importMinified(encoded)) {
-      throw new Error('LOAD_FAILED');
-    }
-  }
-
-  // 共有URLを生成（fallback は現在の location）
-  resolveShareViewUrl(encoded) {
-    if (this.buildShareUrl) {
-      return this.buildShareUrl(encoded);
-    }
-    const { origin, pathname } = window.location;
-    return `${origin}${pathname}?${SHARE_QUERY_KEY}=${encoded}`;
-  }
-
-  // share クエリを除いた編集用 URL を生成
-  buildEditingHistoryUrl() {
-    try {
-      const url = new URL(window.location.href);
-      url.searchParams.delete(SHARE_QUERY_KEY);
-      const search = url.searchParams.toString();
-      const hash = url.hash || '';
-      return `${url.pathname}${search ? `?${search}` : ''}${hash}`;
-    } catch (error) {
-      console.warn('Failed to build editing history url', error);
-      return `${window.location.pathname}${window.location.hash || ''}`;
-    }
-  }
-
-  // popstate 監視や内部状態を初期化
-  reset() {
-    this.historyTrackingActive = false;
-    this.historyEditEntryCreated = false;
-    this.historyEditSnapshot = '';
-    this.initialShareEncoded = '';
-    this.skipShareViewOnBack = false;
-    if (this.boundPopstateHandler && typeof window !== 'undefined') {
-      window.removeEventListener('popstate', this.boundPopstateHandler);
-      this.boundPopstateHandler = null;
-    }
-  }
-}
-
 // 共有リンクモーダルの操作をまとめたクラス
 class ShareModalController {
   // コンストラクタで依存を受け取りDOMを取得
@@ -667,22 +455,23 @@ class ShareModalController {
     this.shareBtn.setAttribute('aria-busy', 'true');
     try {
       const { encoded, url } = this.exportSharePayload();
-      this.toggle(true, url);
+      const canShareInline = url.length <= MAX_INLINE_URL_LENGTH;
+      if (canShareInline) this.toggle(true, url);
 
-      // 127.0.0.1 (ローカル開発環境) の場合は短縮URLの生成をスキップ
-      if (window.location.hostname === '127.0.0.1') {
-        return;
-      }
+      if (window.location.hostname === '127.0.0.1' && canShareInline) return;
 
       try {
-        const shortUrl = await this.createShortShareUrl(encoded);
-        if (shortUrl && this.isModalOpen() && this.modalInput) {
+        const shortUrl = await this.createShortShareUrl(encoded, { requireId: !canShareInline });
+        if (!canShareInline) this.toggle(true, shortUrl);
+        else if (this.isModalOpen() && this.modalInput) {
           this.modalInput.value = shortUrl;
           this.ensureUrlVisible();
         }
       } catch (error) {
         console.error('Failed to create short share url', error);
-        this.statusNotifier?.show('短縮URLの生成に失敗したため通常リンクを表示します', 'error');
+        const message = canShareInline ? '短縮URLの生成に失敗したため通常リンクを表示します'
+          : '作品が大きく、共有リンクを作成できませんでした。再試行するかJSONで保存してください。';
+        this.statusNotifier?.show(message, 'error');
       }
     } catch (error) {
       console.error('Failed to generate share url', error);
@@ -716,7 +505,7 @@ class ShareModalController {
   }
 
   // 短縮URLを生成する非同期処理
-  async createShortShareUrl(encoded) {
+  async createShortShareUrl(encoded, { requireId = false } = {}) {
     const endpoints = this.resolveShortenerEndpoints();
     let lastError = null;
 
@@ -726,17 +515,18 @@ class ShareModalController {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ share: encoded }),
+          signal: AbortSignal.timeout(10000),
         });
         if (!response.ok) {
           lastError = new Error(`SHORTENER_HTTP_${response.status}`);
           continue;
         }
         const data = await response.json();
-        if (!data?.url) {
+        if (!data?.url || (requireId && !SHARE_ID_PATTERN.test(data.shareId || ''))) {
           lastError = new Error('SHORTENER_RESPONSE_INVALID');
           continue;
         }
-        return this.normalizeShortShareUrl(data.url);
+        return data.url;
       } catch (error) {
         lastError = error;
       }
@@ -754,36 +544,18 @@ class ShareModalController {
       }
     };
 
-    const sameOriginEndpoint = new URL(SHARE_SHORTENER_ENDPOINT, window.location.origin).toString();
-    pushUnique(sameOriginEndpoint);
-
     const hostname = window.location.hostname || '';
+    const canonicalEndpoint = new URL(SHARE_SHORTENER_ENDPOINT, SHARE_CANONICAL_ORIGIN).toString();
+    if (hostname === 'himais0giiiin.com') pushUnique(canonicalEndpoint);
+    pushUnique(new URL(SHARE_SHORTENER_ENDPOINT, window.location.origin).toString());
+
     const isBetaHost = /^beta(\.|-)/i.test(hostname);
     if (isBetaHost) {
       pushUnique(new URL(SHARE_SHORTENER_ENDPOINT, SHARE_BETA_ORIGIN).toString());
     }
 
-    pushUnique(new URL(SHARE_SHORTENER_ENDPOINT, SHARE_CANONICAL_ORIGIN).toString());
+    pushUnique(canonicalEndpoint);
     return endpoints;
-  }
-
-  // 短縮URLが期待ドメインになるように整形
-  normalizeShortShareUrl(url) {
-    try {
-      const parsed = new URL(url, window.location.origin);
-      const shareHost = new URL(SHARE_CANONICAL_ORIGIN).hostname;
-      const isHimaisDomain =
-        parsed.hostname === 'himais0giiiin.com' || parsed.hostname.endsWith('.himais0giiiin.com');
-      if (isHimaisDomain && parsed.hostname !== shareHost) {
-        parsed.protocol = 'https:';
-        parsed.hostname = shareHost;
-        return parsed.toString();
-      }
-      return parsed.toString();
-    } catch (error) {
-      console.warn('Failed to normalize short url', error);
-      return url;
-    }
   }
 
   // テキストのクリップボードコピーを試みる
@@ -809,13 +581,13 @@ class ShareImportModalController {
     statusNotifier,
     preferenceManager,
     viewStateController,
-    historyManager,
+    createProjectFromShare,
   }) {
     this.storage = storage;
     this.statusNotifier = statusNotifier;
     this.preferenceManager = preferenceManager;
     this.viewStateController = viewStateController;
-    this.historyManager = historyManager;
+    this.createProjectFromShare = createProjectFromShare;
     this.modalEl = document.getElementById('shareImportModal');
     this.confirmBtn = document.getElementById('shareImportConfirmBtn');
     this.cancelBtn = document.getElementById('shareImportCancelBtn');
@@ -823,7 +595,7 @@ class ShareImportModalController {
     this.downloadBtn = document.getElementById('shareImportDownloadBtn');
     this.skipCheckbox = document.getElementById('shareImportSkipCheckbox');
     this.startEditingBtn = document.getElementById('shareViewStartEditingBtn');
-    this.pendingShareEncoded = '';
+    this.sharedProjectState = '';
     this.bindEvents();
   }
 
@@ -889,26 +661,9 @@ class ShareImportModalController {
     });
   }
 
-  // 閉じた後の後処理 (閲覧モード解除など)
-  finalize(applied) {
-    return this.hideModal().then(() => {
-      if (applied) {
-        const historyHandled =
-          this.historyManager?.beginEditingTransition?.() ?? false; // pushState 成功時はURLを書き換え済み
-        this.pendingShareEncoded = '';
-        this.viewStateController?.setMode(false);
-        // 共有読込中はイベント抑止で自動保存が走らないため、編集開始時に明示的に保存する
-        this.storage?.save?.();
-        if (!historyHandled) {
-          this.cleanupShareQuery();
-        }
-      }
-    });
-  }
-
   // 「編集開始」ボタンから呼び出される処理
   handleStartEditingRequest() {
-    if (!this.viewStateController?.isEnabled()) return;
+    if (!this.viewStateController.isEnabled() || !this.sharedProjectState) return;
     if (this.preferenceManager?.shouldSkipImportDialog()) {
       this.handleConfirm();
       return;
@@ -916,95 +671,87 @@ class ShareImportModalController {
     this.showModal();
   }
 
-  // 確認ボタン押下時の処理
   async handleConfirm() {
-    if (!this.pendingShareEncoded) {
-      this.finalize(false);
+    if (!this.viewStateController.isEnabled() || !this.sharedProjectState) return;
+    try {
+      this.createProjectFromShare(this.sharedProjectState);
+    } catch (error) {
+      this.statusNotifier?.show(error.message || '共有作品を保存できませんでした。', 'error');
       return;
     }
-    if (this.confirmBtn) {
-      this.confirmBtn.disabled = true;
-      this.confirmBtn.setAttribute('aria-busy', 'true');
-    }
-    try {
-      await this.tryImportEncodedPayload(this.pendingShareEncoded);
-      this.statusNotifier?.show('共有ブロックの編集を開始します。(Tips: ブラウザバックで元のブロックを復元できます)', 'success');
-      await this.finalize(true);
-    } catch (error) {
-      console.warn('Failed to read shared layout', error);
-      this.statusNotifier?.show('共有データを適用できませんでした', 'error');
-      await this.finalize(false);
-    } finally {
-      if (this.confirmBtn) {
-        this.confirmBtn.disabled = false;
-        this.confirmBtn.removeAttribute('aria-busy');
-      }
-    }
+    this.sharedProjectState = '';
+    this.viewStateController.setMode(false);
+    this.cleanupShareQuery();
+    await this.hideModal();
+    this.statusNotifier?.show('共有作品を別のプロジェクトに保存しました', 'success');
   }
 
-  // キャンセル系操作時の処理
   handleCancel() {
-    if (!this.isOpen()) return;
-    this.statusNotifier?.show('共有ブロックの読み込みをキャンセルしました', 'info');
-    this.finalize(false);
+    if (this.isOpen()) void this.hideModal();
   }
 
-  // URLクエリに含まれる共有データを適用
   async applySharedLayoutFromQuery() {
     const params = new URLSearchParams(window.location.search);
-    const encoded = params.get(SHARE_QUERY_KEY);
-    if (!encoded) return false;
+    const shareId = params.get(SHARE_ID_QUERY_KEY);
+    const inlineData = params.get(SHARE_QUERY_KEY);
+    if (shareId === null && !inlineData) return false;
 
-    this.pendingShareEncoded = encoded;
+    // Keep the personal project read-only until the share is ready.
+    if (this.startEditingBtn) this.startEditingBtn.disabled = true;
+    this.viewStateController.setMode(true);
     try {
-      await this.tryImportEncodedPayload(encoded);
-      this.historyManager?.registerShareView(encoded); // 閲覧ビューのURLを履歴に固定
-      this.viewStateController?.setMode(true);
+      const encoded = shareId === null ? inlineData : await this.fetchSharedData(shareId);
+      if (!await this.storage.importMinified(encoded)) throw new Error('LOAD_FAILED');
+      // Capture the shared workspace before applying the viewer's block locks.
+      this.sharedProjectState = this.storage.exportText();
+      this.viewStateController.applyUiState();
+      if (this.startEditingBtn) this.startEditingBtn.disabled = !this.sharedProjectState;
       this.statusNotifier?.show('共有ブロックを閲覧専用で開いています', 'info');
       return true;
     } catch (error) {
       console.warn('Failed to read shared layout', error);
       this.statusNotifier?.show('共有データを適用できませんでした', 'error');
-      this.pendingShareEncoded = '';
-      this.viewStateController?.setMode(false);
+      this.viewStateController.setMode(false);
       this.cleanupShareQuery();
       return false;
     }
   }
 
-  // クエリーパラメータからshareを削除
-  cleanupShareQuery() {
-    if (typeof window.history.replaceState === 'function') {
-      window.history.replaceState({}, '', window.location.pathname); // share= を即時除去
+  async fetchSharedData(shareId) {
+    if (!SHARE_ID_PATTERN.test(shareId)) throw new Error('INVALID_SHARE_ID');
+    const origins = new Set([window.location.origin, SHARE_CANONICAL_ORIGIN]);
+    for (const origin of origins) {
+      try {
+        const endpoint = new URL('/share/data/' + shareId, origin);
+        const response = await fetch(endpoint, { signal: AbortSignal.timeout(10000) });
+        if (!response.ok) continue;
+        const { share } = await response.json();
+        if (typeof share === 'string' && share) return share;
+      } catch {
+        // Static deployments use the canonical Worker to resolve shared IDs.
+      }
     }
-    this.historyManager?.reset?.(); // History API 非対応環境では内部状態も破棄
+    throw new Error('SHARE_DATA_UNAVAILABLE');
   }
 
-  // storageへ共有データを書き戻す (失敗時は例外)
-  async tryImportEncodedPayload(encoded) {
-    const success = await this.storage?.importMinified(encoded);
-    if (!success) {
-      throw new Error('LOAD_FAILED');
-    }
+  cleanupShareQuery() {
+    const url = new URL(window.location.href);
+    url.searchParams.delete(SHARE_QUERY_KEY);
+    url.searchParams.delete(SHARE_ID_QUERY_KEY);
+    window.history.replaceState(window.history.state, '', url);
   }
 }
 
 // 各コンポーネントをまとめ上げるエントリーポイントクラス
 class ShareFeature {
   // コンストラクタで依存を受け取り必要なコントローラを生成
-  constructor({ workspace, storage }) {
+  constructor({ workspace, storage, createProjectFromShare }) {
     this.workspace = workspace;
     this.storage = storage;
     this.statusNotifier = new ShareStatusNotifier();
     this.preferenceManager = new SharePreferenceManager();
     this.viewStateController = new ShareViewStateController(workspace);
     this.thumbnailManager = new ShareThumbnailManager(workspace, this.statusNotifier);
-    this.historyManager = new ShareHistoryManager({
-      storage,
-      statusNotifier: this.statusNotifier,
-      viewStateController: this.viewStateController,
-      buildShareUrl: (encoded) => this.buildShareUrl(encoded),
-    });
     this.shareModalController = new ShareModalController({
       statusNotifier: this.statusNotifier,
       thumbnailManager: this.thumbnailManager,
@@ -1016,7 +763,7 @@ class ShareFeature {
       statusNotifier: this.statusNotifier,
       preferenceManager: this.preferenceManager,
       viewStateController: this.viewStateController,
-      historyManager: this.historyManager,
+      createProjectFromShare,
     });
 
     // 自作プラグインの状態を監視してボタンの見た目を更新
@@ -1039,7 +786,8 @@ class ShareFeature {
       origin && origin !== 'null'
         ? `${origin}${pathname}`
         : window.location.href.split('?')[0].split('#')[0];
-    return `${base}?${SHARE_QUERY_KEY}=${encoded}`;
+    const query = new URLSearchParams({ [SHARE_QUERY_KEY]: encoded });
+    return base + '?' + query;
   }
 
   // workspace+storageから共有ペイロードを生成
@@ -1081,7 +829,7 @@ class ShareFeature {
 }
 
 // 共有機能を初期化し、公開APIを返すエントリーポイント
-export const initShareFeature = ({ workspace, storage }) => {
-  const feature = new ShareFeature({ workspace, storage });
+export const initShareFeature = ({ workspace, storage, createProjectFromShare }) => {
+  const feature = new ShareFeature({ workspace, storage, createProjectFromShare });
   return feature.getPublicApi();
 };
